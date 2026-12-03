@@ -1,0 +1,500 @@
+
+      const timer = setTimeout(() => {
+        ws.close();
+        resolve(false);
+      }, 1500);
+      ws.onopen = () => {
+        ws.send(JSON.stringify(payload));
+        clearTimeout(timer);
+        setTimeout(() => ws.close(), 100);
+        resolve(true);
+      };
+      ws.onerror = async () => {
+        clearTimeout(timer);
+        try {
+          const res = await fetch(`${HTTP_BASE}/download`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          resolve(res.ok);
+        } catch {
+          resolve(false);
+        }
+      };
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function probeDirectStream(url) {
+  if (!url || !/^https?:\/\//i.test(url)) {
+    return { ok: false, size: 0, mimeType: "" };
+  }
+  if (SEGMENT_CHUNK_REGEX.test(url)) {
+    return { ok: false, size: 0, mimeType: "" };
+  }
+  try {
+    let res = null;
+    try {
+      const headCtrl = new AbortController();
+      const headTimer = setTimeout(() => headCtrl.abort(), 3000);
+      res = await fetch(url, {
+        method: "HEAD",
+        credentials: "include",
+        signal: headCtrl.signal,
+      });
+      clearTimeout(headTimer);
+    } catch {
+      res = null;
+    }
+
+    const headLen = res && res.ok ? parseInt(res.headers.get("content-length") || "0", 10) : 0;
+    let rangeRes = null;
+    if (
+      !res ||
+      res.status === 405 ||
+      res.status === 501 ||
+      res.status === 403 ||
+      res.status === 400 ||
+      !res.headers.get("content-length") ||
+      (headLen > 0 && headLen < 12 * 1024)
+    ) {
+      try {
+        const rangeCtrl = new AbortController();
+        const rangeTimer = setTimeout(() => rangeCtrl.abort(), 3500);
+        rangeRes = await fetch(url, {
+          method: "GET",
+          headers: { Range: "bytes=0-63" },
+          credentials: "include",
+          signal: rangeCtrl.signal,
+        });
+        clearTimeout(rangeTimer);
+        if (rangeRes.ok || rangeRes.status === 206) {
+          res = rangeRes;
+        }
+      } catch {
+        // keep HEAD response if any
+      }
+    }
+    if (!res || (!res.ok && res.status !== 206)) {
+      return { ok: false, size: 0, mimeType: "" };
+    }
+    const mimeType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    if (
+      mimeType.startsWith("text/") ||
+      mimeType.startsWith("image/") ||
+      mimeType.startsWith("application/json") ||
+      mimeType === "video/mp2t" ||
+      mimeType === "video/f4f" ||
+      mimeType === "application/mp2t" ||
+      mimeType.includes("mpegurl") ||
+      mimeType.includes("dash+xml")
+    ) {
+      return { ok: false, size: 0, mimeType };
+    }
+    if (rangeRes && (rangeRes.ok || rangeRes.status === 206)) {
+      try {
+        const headText = (await rangeRes.text()).slice(0, 64).trimStart().toLowerCase();
+        if (
+          headText.startsWith("#extm3u") ||
+          headText.startsWith("<mpd") ||
+          headText.startsWith("<!doctype") ||
+          headText.startsWith("<html") ||
+          headText.startsWith("{")
+        ) {
+          return { ok: false, size: 0, mimeType };
+        }
+      } catch {
+        // ignore body peek failure
+      }
+    }
+    const rangeTotal = res.headers.get("content-range")?.match(/\/(\d+)\s*$/)?.[1];
+    const len = parseInt(rangeTotal || res.headers.get("content-length") || "0", 10);
+    return {
+      ok: true,
+      size: Number.isFinite(len) && len > 0 ? len : 0,
+      mimeType,
+    };
+  } catch {
+    return { ok: false, size: 0, mimeType: "" };
+  }
+}
+
+function parseM3u8Manifest(m3u8Url, text) {
+  if (!text || !text.includes("#EXTM3U")) return [];
+  const items = [];
+
+  if (text.includes("#EXT-X-STREAM-INF")) {
+    const hasSeparateAudioGroup = /#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI=/i.test(text);
+    const lines = text.split(/\r?\n/).map((l) => l.trim());
+    let maxHeight = 0;
+    let maxWidth = 0;
+    let maxBw = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.startsWith("#EXT-X-STREAM-INF:")) continue;
+      let nextUri = "";
+      for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j] && !lines[j].startsWith("#")) {
+          nextUri = lines[j];
+          break;
+        }
+      }
+      if (!nextUri) continue;
+      let resolvedUrl = nextUri;
+      try {
+        resolvedUrl = new URL(nextUri, m3u8Url).toString();
+      } catch {
+        continue;
+      }
+      const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+      const bwMatch = line.match(/(?:AVERAGE-)?BANDWIDTH=(\d+)/i);
+      const width = resMatch ? parseInt(resMatch[1], 10) : 0;
+      const height = resMatch ? parseInt(resMatch[2], 10) : 0;
+      const bwBps = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+      if (height > maxHeight || (height === maxHeight && bwBps > maxBw)) {
+        maxHeight = height;
+        maxWidth = width;
+        maxBw = bwBps;
+      }
+      if (hasSeparateAudioGroup) continue;
+      const kbps = bwBps > 0 ? Math.round(bwBps / 1000) : 0;
+
+      let label = "HLS Stream";
+      if (height > 0 && kbps > 0) {
+        label = `${height}p HLS · ${kbps} Kbps (${width}x${height})`;
+      } else if (width > 0 && height > 0) {
+        label = `${height}p HLS · ${width}x${height}`;
+      } else if (kbps > 0) {
+        label = `HLS · ${kbps} Kbps`;
+      }
+
+      items.push({
+        url: resolvedUrl,
+        mimeType: "application/x-mpegURL",
+        format: "MP4",
+        fileSize: 0,
+        bitrateBps: bwBps,
+        isAudioOnly: false,
+        isHls: true,
+        height,
+        label,
+      });
+    }
+    if (hasSeparateAudioGroup) {
+      const kbps = maxBw > 0 ? Math.round(maxBw / 1000) : 0;
+      const label =
+        maxHeight > 0
+          ? `${maxHeight}p HLS (Video + Audio)${kbps ? ` · ${kbps} Kbps` : ""}`
+          : "HLS Master (Video + Audio)";
+      return [
+        {
+          url: m3u8Url,
+          mimeType: "application/x-mpegURL",
+          format: "MP4",
+          fileSize: 0,
+          bitrateBps: maxBw,
+          isAudioOnly: false,
+          isHls: true,
+          height: maxHeight || maxWidth,
+          label,
+        },
+      ];
+    }
+    items.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrateBps || 0) - (a.bitrateBps || 0));
+    return items;
+  }
+
+  // Media playlist: sum segment durations ("2 min 20 sec")
+  let totalSec = 0;
+  let segCount = 0;
+  const infMatches = text.matchAll(/#EXTINF:\s*([\d.]+)/gi);
+  for (const m of infMatches) {
+    totalSec += parseFloat(m[1]) || 0;
+    segCount += 1;
+  }
+  const durText = formatDurationHuman(totalSec);
+  const resInUrl = m3u8Url.match(/(?:^|[^0-9])(2160|1440|1080|720|480|360|240)p?(?:[^0-9]|$)/i);
+  const height = resInUrl ? parseInt(resInUrl[1], 10) : 0;
+  const qualPrefix = height >= 240 ? `${height}p HLS` : "HLS Stream";
+  const label = durText
+    ? `${qualPrefix} · ${durText}`
+    : segCount > 0
+    ? `${qualPrefix} · ${segCount} segments`
+    : qualPrefix;
+
+  return [
+    {
+      url: m3u8Url,
+      mimeType: "application/x-mpegURL",
+      format: "MP4",
+      fileSize: 0,
+      bitrateBps: 0,
+      isAudioOnly: false,
+      isHls: true,
+      height,
+      label,
+    },
+  ];
+}
+
+function parseMpdManifest(mpdUrl, text) {
+  if (!text || !/<MPD[\s>]/i.test(text)) return [];
+  const items = [];
+  const seen = new Set();
+  const repRegex = /<Representation\b([^>]*)>([\s\S]*?)<\/Representation>/gi;
+  let match;
+  while ((match = repRegex.exec(text)) !== null) {
+    const attrs = match[1] || "";
+    const body = match[2] || "";
+    const bw = parseInt((attrs.match(/bandwidth=["'](\d+)["']/i) || [])[1] || "0", 10);
+    const width = parseInt((attrs.match(/width=["'](\d+)["']/i) || [])[1] || "0", 10);
+    const height = parseInt((attrs.match(/height=["'](\d+)["']/i) || [])[1] || "0", 10);
+    const mime = ((attrs.match(/mimeType=["']([^"']+)["']/i) || [])[1] || "").toLowerCase();
+    const baseMatch = body.match(/<BaseURL[^>]*>([^<]+)<\/BaseURL>/i);
+
+    let targetUrl = mpdUrl;
+    let isDirectMp4 = false;
+    if (baseMatch && baseMatch[1]) {
+      try {
+        targetUrl = new URL(baseMatch[1].trim(), mpdUrl).toString();
+        isDirectMp4 = /\.mp4(\?|$)/i.test(targetUrl) || mime.includes("mp4");
+      } catch {
+        targetUrl = mpdUrl;
+      }
+    }
+
+    const isAudio = mime.startsWith("audio/");
+    const kbps = bw > 0 ? Math.round(bw / 1000) : 0;
+    const dedupe = `${targetUrl}|${height}|${kbps}|${isAudio ? "a" : "v"}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+
+    const ext = isAudio ? "M4A" : mime.includes("webm") ? "WebM" : "MP4";
+    let label;
+    if (isAudio) {
+      label = kbps > 0 ? `Audio ${ext} · ${kbps} Kbps` : `Audio ${ext}`;
+    } else if (height > 0 && kbps > 0) {
+      label = `${height}p ${ext} · ${kbps} Kbps`;
+    } else if (height > 0) {
+      label = `${height}p ${ext}`;
+    } else if (kbps > 0) {
+      label = `DASH ${ext} · ${kbps} Kbps`;
+    } else {
+      label = `DASH ${ext}`;
+    }
+
+    items.push({
+      url: targetUrl,
+      mimeType: mime || (isAudio ? "audio/mp4" : "video/mp4"),
+      format: ext,
+      fileSize: 0,
+      bitrateBps: bw,
+      isAudioOnly: isAudio,
+      isHls: !isDirectMp4 || targetUrl === mpdUrl,
+      height,
+      label,
+    });
+  }
+
+  if (items.length === 0) {
+    items.push({
+      url: mpdUrl,
+      mimeType: "application/dash+xml",
+      format: "MP4",
+      fileSize: 0,
+      bitrateBps: 0,
+      isAudioOnly: false,
+      isHls: true,
+      height: 0,
+      label: "DASH Stream",
+    });
+  }
+
+  items.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrateBps || 0) - (a.bitrateBps || 0));
+  return items;
+}
+
+function extractUsefulRequestHeaders(headersArray) {
+  const out = {};
+  if (!Array.isArray(headersArray)) return out;
+  for (const h of headersArray) {
+    const name = String(h?.name || "").trim();
+    const val = String(h?.value || "");
+    if (!name || !val) continue;
+    const low = name.toLowerCase();
+    if (
+      low === "referer" ||
+      low === "origin" ||
+      low === "user-agent" ||
+      low === "authorization" ||
+      low === "cookie" ||
+      low === "accept-language" ||
+      low.startsWith("x-")
+    ) {
+      out[name] = val;
+    }
+  }
+  return out;
+}
+
+function getCapturedRequestMeta(tabId, requestId, url) {
+  const byId = requestId ? requestHeadersById.get(requestId) : null;
+  const byUrl = tabId >= 0 && url ? requestHeadersByUrl.get(`${tabId}|${url}`) : null;
+  const merged = { ...(byUrl || {}), ...(byId || {}) };
+  let referer = "";
+  for (const [k, v] of Object.entries(merged)) {
+    if (k.toLowerCase() === "referer") {
+      referer = v;
+      break;
+    }
+  }
+  return { headers: Object.keys(merged).length > 0 ? merged : null, referer };
+}
+
+function rememberRequestHeaders(details) {
+  if (details.tabId < 0 || !details.url || NON_MEDIA_REQUEST_TYPES.has(details.type)) return;
+  const extracted = extractUsefulRequestHeaders(details.requestHeaders);
+  if (Object.keys(extracted).length === 0) return;
+  if (details.requestId) {
+    requestHeadersById.set(details.requestId, extracted);
+    if (requestHeadersById.size > 800) {
+      const first = requestHeadersById.keys().next().value;
+      requestHeadersById.delete(first);
+    }
+  }
+  const urlKey = `${details.tabId}|${details.url}`;
+  requestHeadersByUrl.set(urlKey, extracted);
+  if (requestHeadersByUrl.size > 800) {
+    const first = requestHeadersByUrl.keys().next().value;
+    requestHeadersByUrl.delete(first);
+  }
+}
+
+try {
+  chrome.webRequest.onSendHeaders.addListener(
+    rememberRequestHeaders,
+    { urls: ["<all_urls>"] },
+    ["requestHeaders", "extraHeaders"]
+  );
+} catch {
+  chrome.webRequest.onSendHeaders.addListener(
+    rememberRequestHeaders,
+    { urls: ["<all_urls>"] },
+    ["requestHeaders"]
+  );
+}
+
+function storeTabMediaItem(tabId, key, entry) {
+  if (tabId < 0 || !entry?.url) return;
+  if (!tabMediaMap.has(tabId)) {
+    tabMediaMap.set(tabId, new Map());
+  }
+  const perTab = tabMediaMap.get(tabId);
+  const existing = perTab.get(key);
+  const existingHasRichQual = Boolean(existing && ((existing.height || 0) > 0 || (existing.bitrateBps || 0) > 0));
+  const entryHasRichQual = Boolean((entry.height || 0) > 0 || (entry.bitrateBps || 0) > 0);
+  perTab.set(key, {
+    ...(existing || {}),
+    ...entry,
+    frameId:
+      typeof entry.frameId === "number" && entry.frameId >= 0
+        ? entry.frameId
+        : typeof existing?.frameId === "number"
+        ? existing.frameId
+        : -1,
+    height: entry.height || existing?.height || 0,
+    bitrateBps: entry.bitrateBps || existing?.bitrateBps || 0,
+    label:
+      existingHasRichQual && !entryHasRichQual
+        ? existing.label
+        : entry.label || existing?.label,
+    headers: entry.headers || existing?.headers,
+    referer: entry.referer || existing?.referer,
+    fileSize: Math.max(entry.fileSize || 0, existing?.fileSize || 0),
+    capturedAt: Date.now(),
+  });
+}
+
+async function expandManifestUrl(manifestUrl, kindHint, capturedHeaders) {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const safeFetchHeaders = {};
+    if (capturedHeaders && typeof capturedHeaders === "object") {
+      for (const [k, v] of Object.entries(capturedHeaders)) {
+        const low = k.toLowerCase();
+        if (low === "authorization" || low.startsWith("x-")) {
+          safeFetchHeaders[k] = v;
+        }
+      }
+    }
+    const res = await fetch(manifestUrl, {
+      method: "GET",
+      credentials: "include",
+      headers: Object.keys(safeFetchHeaders).length > 0 ? safeFetchHeaders : undefined,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const text = await res.text();
+    if (text.includes("#EXTM3U") || kindHint === "m3u8") {
+      return parseM3u8Manifest(manifestUrl, text);
+    }
+    if (/<MPD[\s>]/i.test(text) || kindHint === "mpd") {
+      return parseMpdManifest(manifestUrl, text);
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+const expandedManifestCache = new Set();
+
+// Passively sniff media URLs per tab via webRequest with real Content-Range, clen & manifest auto-expansion
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    // When a server iframe navigates to a new document, drop stale sniffed media for that frameId
+    if (details.type === "sub_frame" && typeof details.frameId === "number" && details.frameId > 0) {
+      const perTab = tabMediaMap.get(details.tabId);
+      if (perTab) {
+        for (const [k, v] of perTab.entries()) {
+          if (v && v.frameId === details.frameId) {
+            perTab.delete(k);
+          }
+        }
+      }
+      return;
+    }
+    // Reference-downloader rules: successful responses only, never images/fonts/scripts
+    if (details.statusCode !== 200 && details.statusCode !== 206) return;
+    if (NON_MEDIA_REQUEST_TYPES.has(details.type)) return;
+
+    const urlLow = details.url.toLowerCase();
+    // Skip individual HLS/DASH media chunks (.ts / .m4s / seg_1) when playlists exist
+    if (SEGMENT_CHUNK_REGEX.test(details.url) && !urlLow.includes(".m3u8") && !urlLow.includes(".mpd")) {
+      return;
+    }
+
+    const contentTypeHeader = details.responseHeaders?.find(
+      (h) => h.name.toLowerCase() === "content-type"
+    );
+    const contentLengthHeader = details.responseHeaders?.find(
+      (h) => h.name.toLowerCase() === "content-length"
+    );
+    const contentRangeHeader = details.responseHeaders?.find(
+      (h) => h.name.toLowerCase() === "content-range"
+    );
+
+    const mime = contentTypeHeader?.value?.split(";")[0]?.trim()?.toLowerCase() || "";
+    const serverHeader = details.responseHeaders?.find((h) => h.name.toLowerCase() === "server");
+    const dispositionHeader = details.responseHeaders?.find(
+      (h) => h.name.toLowerCase() === "content-disposition"
+    );
+    if (/DCLK-AdSvr/i.test(serverHeader?.value || "")) return; // DoubleClick ad server
+    const rangeTotalMatch = contentRangeHeader?.value?.match(/\/(\d+)\s*$/);
+    const headerSize = rangeTotalMatch

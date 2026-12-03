@@ -1,0 +1,6 @@
+{
+  "name": "NeatDM Studio",
+  "description": "Modernized Neat Download Manager (NDM 1.4.24) with Dynamic HTTP Segmentation, HLS Merger, Local WebSocket Bridge, Realm DB Persistence, and Electron Desktop Export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
